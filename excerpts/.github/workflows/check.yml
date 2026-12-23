@@ -1,0 +1,108 @@
+name: check
+
+# CI は段階ごとに動かすものを決めている。GitHub Actions の無料枠の節約のため。
+#   - check（軽いチェック）：PR のすべての段階と、main への push で動く
+#   - db-e2e（重いジョブ）：PR が Ready for review になったとき、そのあとの push、手動（Run workflow）でだけ動く
+#     下書きの間・main への push・文書だけの変更のときは動かさない
+# 重いジョブはワークフローごと（paths）ではなく、ジョブの条件（if）で止める。
+# 必須チェックを入れたときに、ジョブの条件で止めたものは成功として扱われ、マージが止まらないため。
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同じ PR に新しいコミットが来たら、古い実行は止める。main への push は止めない
+concurrency:
+  group: check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # PR では「main に取り込んだ形」のコミットと、その1つ前（main）を比べる
+          fetch-depth: 2
+      # 文書・雛形だけの変更なら、重いジョブ（db-e2e）を動かさない
+      - name: 文書だけの変更かを調べる
+        id: changes
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # 比べられないとき（git diff の失敗）は、ここでジョブが失敗する（黙って重いジョブを飛ばさない）
+          files="$(git diff --name-only HEAD^1 HEAD)"
+          code=false
+          while IFS= read -r f; do
+            case "$f" in
+              ''|*.md|docs/*) ;;
+              *) code=true; echo "コードの変更: $f" ;;
+            esac
+          done <<< "$files"
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: scripts/check.sh
+
+  # ローカルの Supabase を起動して、マイグレーション・シード・DB のテストを実行し（scripts/check-db.sh）、
+  # そのあと Supabase を新しく起動し直して、ビルドしたアプリで主要な業務の流れをブラウザで通す（tests/e2e）。
+  # もとは db と e2e の2つのジョブだったが、npm ci を1回にするため1つにした（ジョブごとに1分へ切り上げて数えられる）。
+  # E2E はこれまでどおり空の DB から始めるため、DB のテストのあとで Supabase を止めて起動し直す。
+  # 接続先と鍵は、Supabase CLI のローカル専用の値を使う（秘密情報は使わない）。
+  db-e2e:
+    needs: check
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.draft == false && needs.check.outputs.code == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: ローカルの Supabase を起動（DB のテスト用）
+        run: npx --no-install supabase start -x studio,mailpit,postgres-meta,imgproxy
+      - run: scripts/check-db.sh
+      - name: ローカルの Supabase を止めて、空の DB で起動し直す（E2E 用）
+        run: |
+          npx --no-install supabase stop --no-backup
+          npx --no-install supabase start -x studio,mailpit,postgres-meta,imgproxy
+      - run: npm run db:deploy
+        env:
+          # ローカルの Supabase 専用の値（supabase/roles.sql、.env.example）。
+          MIGRATION_DATABASE_URL: postgresql://prisma:prisma-local@127.0.0.1:54322/postgres
+      # シードのアカウントでログインする E2E（tests/e2e/seed-login.spec.ts）のため。
+      - run: npm run db:seed
+        env:
+          MIGRATION_DATABASE_URL: postgresql://prisma:prisma-local@127.0.0.1:54322/postgres
+      - name: Playwright の Chromium を入れる
+        run: npx --no-install playwright install --with-deps chromium
+      - run: npm run test:e2e
+        env:
+          CI: "true"
+      - name: 失敗したときの報告を残す
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 7
+      - name: ローカルの Supabase を停止
+        if: always()
+        run: npx --no-install supabase stop --no-backup
